@@ -9,7 +9,7 @@ updates:
         patterns:
           - "*"
 
-  - package-ecosystem: "docker"
-    directory: "/"
-    schedule:
-      interval: "weekly"
+  # No "docker" ecosystem: the base image is a rolling tag
+  # (baseimage-ubuntu:resolute) set via ARG BASE_IMAGE, so Dependabot has
+  # nothing to bump. Base and package updates are handled by
+  # .github/workflows/scheduled-release.yml.
