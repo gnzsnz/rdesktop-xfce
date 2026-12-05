@@ -6,7 +6,11 @@ name: Scheduled release
 
 on:
   schedule:
-    - cron: "23 5 * * 1" # Monday 05:23 UTC
+    # Sunday 05:23 UTC: about 23h before the ib-gateway-docker stable
+    # rebuild (Monday 04:00 UTC), which builds tws-rdesktop FROM
+    # rdesktop-xfce:latest. The margin covers cron delay, the no-cache
+    # build, and a manual rerun if the Trivy gate blocks.
+    - cron: "23 5 * * 0"
   workflow_dispatch:
     inputs:
       force:
