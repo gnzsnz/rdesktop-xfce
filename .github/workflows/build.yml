@@ -12,6 +12,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -35,3 +38,45 @@ jobs:
           push: false
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # Second build hits the cache from the step above; it only loads
+      # the amd64 image into the local daemon for testing.
+      - name: Load amd64 image for tests
+        id: load
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: rdesktop-xfce:ci
+          cache-from: type=gha
+
+      - name: Smoke test
+        run: .github/scripts/smoke-test.sh rdesktop-xfce:ci
+
+      - name: Vulnerability scan (gate)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: rdesktop-xfce:ci
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Vulnerability scan (SARIF)
+        if: ${{ always() && steps.load.outcome == 'success' && github.event_name == 'push' }}
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: rdesktop-xfce:ci
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Upload SARIF
+        if: ${{ always() && steps.load.outcome == 'success' && github.event_name == 'push' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-image
