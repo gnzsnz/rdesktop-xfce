@@ -62,7 +62,7 @@ jobs:
               reasons+=("base image digest changed (${current:-unknown} -> ${upstream})")
             fi
 
-            upgradable=$(docker run --rm --entrypoint bash "$IMAGE" -c \
+            upgradable=$(docker run --rm --platform linux/amd64 --entrypoint bash "$IMAGE" -c \
               'apt-get update -qq >/dev/null 2>&1 && apt list --upgradable 2>/dev/null | tail -n +2')
             if [ -n "$upgradable" ]; then
               count=$(printf '%s\n' "$upgradable" | wc -l | tr -d ' ')
