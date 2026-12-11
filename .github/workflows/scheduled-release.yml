@@ -1,0 +1,116 @@
+name: Scheduled release
+
+# Weekly security rebuild. Publishes a new vYYMM.N release only when the
+# published :latest image is stale: the upstream base image digest moved,
+# or apt reports upgradable packages inside the image.
+
+on:
+  schedule:
+    # Sunday 05:23 UTC: about 23h before the ib-gateway-docker stable
+    # rebuild (Monday 04:00 UTC), which builds tws-rdesktop FROM
+    # rdesktop-xfce:latest. The margin covers cron delay, the no-cache
+    # build, and a manual rerun if the Trivy gate blocks.
+    - cron: "23 5 * * 0"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Release even if no updates are detected"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scheduled-release
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/gnzsnz/rdesktop-xfce:latest
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.check.outputs.release }}
+      reason: ${{ steps.check.outputs.reason }}
+      version: ${{ steps.version.outputs.next }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check published image for updates
+        id: check
+        env:
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          reasons=()
+
+          base_ref=$(grep -m1 '^ARG BASE_IMAGE=' Dockerfile | cut -d= -f2-)
+          upstream=$(docker buildx imagetools inspect "$base_ref" --format '{{json .Manifest}}' | jq -r '.digest')
+          echo "Upstream base $base_ref: $upstream"
+
+          if ! docker pull --quiet --platform linux/amd64 "$IMAGE"; then
+            reasons+=("published image $IMAGE not found")
+          else
+            current=$(docker inspect -f '{{ index .Config.Labels "org.opencontainers.image.base.digest" }}' "$IMAGE")
+            echo "Published image base: ${current:-<no label>}"
+            if [ "$current" != "$upstream" ]; then
+              reasons+=("base image digest changed (${current:-unknown} -> ${upstream})")
+            fi
+
+            upgradable=$(docker run --rm --platform linux/amd64 --entrypoint bash "$IMAGE" -c \
+              'apt-get update -qq >/dev/null 2>&1 && apt list --upgradable 2>/dev/null | tail -n +2')
+            if [ -n "$upgradable" ]; then
+              count=$(printf '%s\n' "$upgradable" | wc -l | tr -d ' ')
+              reasons+=("${count} upgradable packages")
+              {
+                echo "### Upgradable packages"
+                echo '```'
+                printf '%s\n' "$upgradable"
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          if [ "$FORCE" = true ]; then
+            reasons+=("manual force")
+          fi
+
+          if [ "${#reasons[@]}" -gt 0 ]; then
+            reason=$(IFS='; '; echo "${reasons[*]}")
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          else
+            reason="image is up to date"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          echo "Decision: $reason" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Compute next version
+        id: version
+        run: |
+          set -euo pipefail
+          prefix="v$(date -u +%y%m)"
+          last=$(git tag -l "${prefix}.*" | sed "s/^${prefix}\.//" | sort -n | tail -n 1)
+          next="${prefix}.$(( ${last:-0} + 1 ))"
+          echo "Next version: $next"
+          echo "next=$next" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: check
+    if: needs.check.outputs.release == 'true'
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      security-events: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      version: ${{ needs.check.outputs.version }}
+      no_cache: true
+      reason: ${{ needs.check.outputs.reason }}
+    secrets: inherit

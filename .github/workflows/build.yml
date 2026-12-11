@@ -11,19 +11,32 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # Dockerfile lint is arch-independent; run once.
       - name: Lint Dockerfile
+        if: ${{ matrix.arch == 'amd64' }}
         uses: hadolint/hadolint-action@v3.5.0
         with:
           dockerfile: Dockerfile
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
+      # Native per-arch runners: no QEMU needed.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -31,7 +44,62 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ matrix.platform }}
           push: false
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=build-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=build-${{ matrix.arch }}
+
+      # Second build hits the cache from the step above; it only loads
+      # the native-arch image into the local daemon for testing.
+      - name: Load native image for tests
+        id: load
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: rdesktop-xfce:ci
+          cache-from: type=gha,scope=build-${{ matrix.arch }}
+
+      - name: Smoke test
+        run: .github/scripts/smoke-test.sh rdesktop-xfce:ci
+
+      # Report-only, same policy as publish.yml: upstream CVEs must not
+      # block unrelated changes. See the job summary for findings.
+      - name: Vulnerability scan (report)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: rdesktop-xfce:ci
+          format: table
+          output: trivy-report.txt
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Vulnerability summary
+        if: ${{ always() && steps.load.outcome == 'success' }}
+        run: |
+          {
+            echo "## Trivy (${{ matrix.arch }}): fixable CRITICAL/HIGH"
+            echo '```'
+            cat trivy-report.txt 2>/dev/null || echo "no report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Vulnerability scan (SARIF)
+        if: ${{ always() && steps.load.outcome == 'success' && github.event_name == 'push' }}
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: rdesktop-xfce:ci
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Upload SARIF
+        if: ${{ always() && steps.load.outcome == 'success' && github.event_name == 'push' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-image-${{ matrix.arch }}

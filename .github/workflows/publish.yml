@@ -1,23 +1,123 @@
 name: Publish
 
 on:
+  # Manual release: push a vYYMM.N tag.
   push:
     tags: ["v*"]
+  # Automated release: called by scheduled-release.yml. A tag pushed with
+  # GITHUB_TOKEN does not trigger other workflows, so the caller passes
+  # the version and the release step below creates the tag.
+  workflow_call:
+    inputs:
+      version:
+        description: "Release tag, e.g. v2612.1"
+        required: true
+        type: string
+      no_cache:
+        description: "Build without layer cache so apt-get upgrade runs"
+        required: false
+        type: boolean
+        default: false
+      reason:
+        description: "Why this release was built (shown in release notes)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
   packages: write
   id-token: write
+  security-events: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version || github.ref_name }}
+  IMAGE_GHCR: ghcr.io/gnzsnz/rdesktop-xfce
+  IMAGE_DOCKERHUB: docker.io/gnzsnz/rdesktop-xfce
+  PLATFORMS: linux/amd64,linux/arm64
 
 jobs:
-  publish:
+  # Arch-independent prep: validate version, pin base digest, render
+  # tags/labels once so both native builders use identical inputs.
+  resolve:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      pinned_base: ${{ steps.resolve-base.outputs.pinned_base }}
+      base_ref: ${{ steps.resolve-base.outputs.base_ref }}
+      base_digest: ${{ steps.resolve-base.outputs.base_digest }}
+      tags: ${{ steps.meta.outputs.tags }}
+      labels: ${{ steps.meta.outputs.labels }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
+      - name: Validate version
+        run: |
+          set -euo pipefail
+          if ! [[ "$VERSION" =~ ^v[0-9]{4}\.[0-9]+$ ]]; then
+            echo "::error::Version '$VERSION' does not match vYYMM.N"
+            exit 1
+          fi
+
+      - name: Resolve base image digest
+        id: resolve-base
+        run: |
+          set -euo pipefail
+          base_ref=$(grep -m1 '^ARG BASE_IMAGE=' Dockerfile | cut -d= -f2-)
+          digest=$(docker buildx imagetools inspect "$base_ref" --format '{{json .Manifest}}' | jq -r '.digest')
+          pinned="${base_ref%%:*}@${digest}"
+          echo "Pinning base image: $pinned"
+          {
+            echo "base_ref=$base_ref"
+            echo "base_digest=$digest"
+            echo "pinned_base=$pinned"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: |
+            ${{ env.IMAGE_GHCR }}
+            ${{ env.IMAGE_DOCKERHUB }}
+          tags: |
+            type=match,pattern=v(.*),group=1,value=${{ env.VERSION }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.base.name=${{ steps.resolve-base.outputs.base_ref }}
+            org.opencontainers.image.base.digest=${{ steps.resolve-base.outputs.base_digest }}
+
+  # One native builder per arch. No QEMU: each runner builds and pushes
+  # only its own platform by digest. The merge job below combines the
+  # two digests into the multi-arch tags.
+  build:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-26.04
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -35,42 +135,183 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Resolve base image digest
-        id: resolve-base
-        run: |
-          set -euo pipefail
-          base_ref=$(grep -m1 '^ARG BASE_IMAGE=' Dockerfile | cut -d= -f2-)
-          digest=$(docker buildx imagetools inspect "$base_ref" --format '{{json .Manifest}}' | jq -r '.digest')
-          pinned="${base_ref%%:*}@${digest}"
-          echo "Pinning base image: $pinned"
-          echo "pinned_base=$pinned" >> "$GITHUB_OUTPUT"
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: |
-            ghcr.io/gnzsnz/rdesktop-xfce
-            docker.io/gnzsnz/rdesktop-xfce
-          tags: |
-            type=match,pattern=v(.*),group=1
-            type=raw,value=latest
-
-      - name: Build and push
+      # With no_cache the package layer is rebuilt, so apt-get upgrade
+      # pulls current fixes. Push by digest so the merge job can ship
+      # exactly the layers tested below.
+      - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,"name=${{ env.IMAGE_GHCR }},${{ env.IMAGE_DOCKERHUB }}",push-by-digest=true,name-canonical=true,push=true
+          no-cache: ${{ inputs.no_cache || false }}
+          labels: ${{ needs.resolve.outputs.labels }}
           build-args: |
-            BASE_IMAGE=${{ steps.resolve-base.outputs.pinned_base }}
+            BASE_IMAGE=${{ needs.resolve.outputs.pinned_base }}
           provenance: true
           sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: ${{ !inputs.no_cache && format('type=gha,scope=publish-{0}', matrix.arch) || '' }}
+          cache-to: type=gha,mode=max,scope=publish-${{ matrix.arch }}
+
+      - name: Pull pushed digest for tests
+        id: load
+        run: |
+          set -euo pipefail
+          digest="${{ steps.build.outputs.digest }}"
+          ref="${IMAGE_GHCR}@${digest}"
+          docker pull "$ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test
+        run: .github/scripts/smoke-test.sh "${{ steps.load.outputs.ref }}"
+
+      # Report-only: a rebuild with fresh packages is never less secure
+      # than the image it replaces, so findings must not block the release.
+      # Results go to the job summary and (next steps) code scanning.
+      - name: Vulnerability scan (report)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ steps.load.outputs.ref }}
+          format: table
+          output: trivy-report.txt
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Vulnerability summary
+        if: ${{ always() && steps.load.outcome == 'success' }}
+        run: |
+          {
+            echo "## Trivy (${{ matrix.arch }}): fixable CRITICAL/HIGH"
+            echo '```'
+            cat trivy-report.txt 2>/dev/null || echo "no report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Vulnerability scan (SARIF)
+        if: ${{ always() && steps.load.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ steps.load.outputs.ref }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "0"
+
+      - name: Upload SARIF
+        if: ${{ always() && steps.load.outcome == 'success' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-image-${{ matrix.arch }}
+
+      - name: Export digest
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${{ matrix.arch }}-${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create manifest list and push
+        id: merge
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          tags=()
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              tags+=("$tag")
+            fi
+          done <<< "${{ needs.resolve.outputs.tags }}"
+          if [ "${#tags[@]}" -eq 0 ]; then
+            echo "::error::No tags resolved from needs.resolve.outputs.tags"
+            exit 1
+          fi
+          amd64_sha=""
+          arm64_sha=""
+          refs=()
+          shopt -s nullglob
+          files=(*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No digest files found in /tmp/digests"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            case "$f" in
+              amd64-*) sha="${f#amd64-}" ; amd64_sha="$sha" ;;
+              arm64-*) sha="${f#arm64-}" ; arm64_sha="$sha" ;;
+              sha256-*) sha="${f#sha256-}" ;;
+              *) sha="$f" ; sha="${sha#sha256:}" ;;
+            esac
+            if ! [[ "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Unexpected digest file name: $f"
+              exit 1
+            fi
+            refs+=("${IMAGE_GHCR}@sha256:$sha")
+          done
+          if [ -z "$amd64_sha" ] || [ -z "$arm64_sha" ]; then
+            echo "::error::Missing per-arch digest (amd64='${amd64_sha}', arm64='${arm64_sha}')"
+            exit 1
+          fi
+          tag_args=()
+          for t in "${tags[@]}"; do
+            tag_args+=(-t "$t")
+          done
+          echo "Tags: ${tags[*]}"
+          echo "Digests: ${refs[*]}"
+          create_out=$(docker buildx imagetools create "${tag_args[@]}" "${refs[@]}")
+          printf '%s\n' "$create_out"
+          new_digest=$(printf '%s\n' "$create_out" | grep -Eo 'sha256:[0-9a-f]{64}' | head -n 1 || true)
+          if [ -z "$new_digest" ]; then
+            echo "imagetools create printed no digest, inspecting first tag ${tags[0]}"
+            new_digest=$(docker buildx imagetools inspect "${tags[0]}" --format '{{json .Manifest}}' | jq -r '.digest')
+          fi
+          {
+            echo "digest=$new_digest"
+            echo "amd64_digest=sha256:$amd64_sha"
+            echo "arm64_digest=sha256:$arm64_sha"
+          } >> "$GITHUB_OUTPUT"
+          echo "Published digest: $new_digest"
 
       - name: Install cosign
         uses: sigstore/cosign-installer@v3
@@ -78,46 +319,60 @@ jobs:
       - name: Sign images (keyless)
         run: |
           set -euo pipefail
-          cosign sign --yes "ghcr.io/gnzsnz/rdesktop-xfce@${{ steps.build.outputs.digest }}"
-          cosign sign --yes "docker.io/gnzsnz/rdesktop-xfce@${{ steps.build.outputs.digest }}"
+          cosign sign --yes "${IMAGE_GHCR}@${{ steps.merge.outputs.digest }}"
+          cosign sign --yes "${IMAGE_DOCKERHUB}@${{ steps.merge.outputs.digest }}"
 
       - name: Collect reproducibility evidence
+        env:
+          REASON: ${{ inputs.reason }}
         run: |
           set -euo pipefail
-          digest="${{ steps.build.outputs.digest }}"
+          digest="${{ steps.merge.outputs.digest }}"
 
           {
             echo "## Build info"
             echo
-            echo "- Tag: ${GITHUB_REF_NAME}"
+            echo "- Tag: ${VERSION}"
+            if [ -n "${REASON}" ]; then
+              echo "- Release reason: ${REASON}"
+            fi
             echo "- Git commit: ${GITHUB_SHA}"
             echo "- Build timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "- Base image (pinned): ${{ steps.resolve-base.outputs.pinned_base }}"
+            echo "- Base image (pinned): ${{ needs.resolve.outputs.pinned_base }}"
             echo "- Published image digest: ${digest}"
-            echo "- Platforms: linux/amd64,linux/arm64"
-            echo "- Registries: ghcr.io/gnzsnz/rdesktop-xfce, docker.io/gnzsnz/rdesktop-xfce"
+            echo "- amd64 image digest: ${{ steps.merge.outputs.amd64_digest }}"
+            echo "- arm64 image digest: ${{ steps.merge.outputs.arm64_digest }}"
+            echo "- Platforms: ${PLATFORMS}"
+            echo "- Registries: ${IMAGE_GHCR}, ${IMAGE_DOCKERHUB}"
             echo
-            echo "Image tags: \`${GITHUB_REF_NAME}\` and \`latest\`. \`latest\` is mutable — pin by tag or by digest for reproducibility."
+            echo "Image tags: \`${VERSION#v}\` and \`latest\`. \`latest\` is mutable — pin by tag or by digest for reproducibility."
             echo
             echo "### Verify"
             echo '```bash'
-            echo "cosign verify ghcr.io/gnzsnz/rdesktop-xfce@${digest} \\"
+            echo "cosign verify ${IMAGE_GHCR}@${digest} \\"
             echo "  --certificate-identity-regexp '.*' --certificate-oidc-issuer https://token.actions.githubusercontent.com"
             echo
-            echo "docker buildx imagetools inspect ghcr.io/gnzsnz/rdesktop-xfce@${digest} --format '{{json .SBOM}}'"
-            echo "docker buildx imagetools inspect ghcr.io/gnzsnz/rdesktop-xfce@${digest} --format '{{json .Provenance}}'"
+            echo "# Attestations live on the per-arch manifests, not the index:"
+            echo "docker buildx imagetools inspect ${IMAGE_GHCR}@${{ steps.merge.outputs.amd64_digest }} --format '{{json .Provenance}}'"
+            echo "docker buildx imagetools inspect ${IMAGE_GHCR}@${{ steps.merge.outputs.amd64_digest }} --format '{{json .SBOM}}'"
+            echo "docker buildx imagetools inspect ${IMAGE_GHCR}@${{ steps.merge.outputs.arm64_digest }} --format '{{json .Provenance}}'"
+            echo "docker buildx imagetools inspect ${IMAGE_GHCR}@${{ steps.merge.outputs.arm64_digest }} --format '{{json .SBOM}}'"
             echo '```'
           } > BUILD_INFO.md
 
           sed \
-            -e "s#ghcr.io/gnzsnz/rdesktop-xfce:latest#ghcr.io/gnzsnz/rdesktop-xfce@${digest}#g" \
+            -e "s#${IMAGE_GHCR}:latest#${IMAGE_GHCR}@${digest}#g" \
             docker-compose.yml > compose.release.yml
 
           sha256sum compose.release.yml > SHA256SUMS
 
+      # Creates the tag at GITHUB_SHA when called from scheduled-release.yml.
+      # A tag created with GITHUB_TOKEN does not re-trigger this workflow.
       - name: Create release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
           append_body: true
           body_path: BUILD_INFO.md
